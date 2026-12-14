@@ -1,21 +1,24 @@
 """
-pandas_xform / MakePandasXformGraph: binned feature-vs-target graphs for pandas DataFrames.
+xform / MakeXformGraph: binned feature-vs-target graphs for pandas DataFrames.
 
-The same binning as codelib.spark_xform.xform, without PySpark.
+The pandas twin of codelib.spark_xform: same arguments, binning and plot, no PySpark.
+The package exports them as pandas_xform / MakePandasXformGraph.
 
 Requires matplotlib:  pip install "codelib[plot]"
 """
 
+import json
 import math
 import os
 import re
 
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
 
-__all__ = ["pandas_xform", "MakePandasXformGraph"]
+__all__ = ["xform", "MakeXformGraph", "pandas_xform", "MakePandasXformGraph"]
 
 
 COLUMN_COLORS = [
@@ -44,12 +47,13 @@ GROUP_COLORS = [
 	"#d1e4f2"
 ]
 
-GOLDEN_RATIO = (1 + math.sqrt(5)) / 2
+OVERALL_COLOR = "black"
 VOLUME_COLOR = "gray"
 AVERAGE_COLOR = "red"
+GOLDEN_RATIO = (1 + math.sqrt(5)) / 2
 VOLUME_HEADROOM = 1.6       # volume axis top = tallest bar x this, so the tallest bar fills ~5/8 of the height
-MISSING_LABEL = "Missing"
-OTHERS_LABEL = "All others"
+OVERALL_LINEWIDTH = 2.75
+MORELINE_LINEWIDTH = 1.75
 
 
 def _as_list(x):
@@ -77,6 +81,11 @@ def _pick_colors(palette, n):
 	return [palette[i] for i in idx]
 
 
+def _is_numeric_col(ds, colname):
+	dtype = ds[colname].dtype
+	return pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype)
+
+
 def _normalize_per_plot_arg(x, g):
 	if x is None:
 		return [None] * g
@@ -99,13 +108,6 @@ def _fmt_bin_num(x):
 	return f"{x:g}"
 
 
-def _num_bins(unique_values):
-	if unique_values > 15:
-		return int(math.ceil(15 + math.log2(unique_values - 15) / 2))
-
-	return unique_values
-
-
 def _normalize_fixpoint_specs(fixpoints):
 	fixpoints = _as_list(fixpoints)
 	specs = []
@@ -118,16 +120,34 @@ def _normalize_fixpoint_specs(fixpoints):
 			if low > high:
 				raise ValueError("Each fixpoints range must be supplied as [low, high].")
 
-			specs.append({"raw": item, "low": low, "high": high, "type": "range"})
+			specs.append(
+				{
+					"raw": item,
+					"low": low,
+					"high": high,
+					"type": "range"
+				}
+			)
 
 		else:
 			val = float(item)
-			specs.append({"raw": item, "low": val, "high": val, "type": "point"})
+
+			specs.append(
+				{
+					"raw": item,
+					"low": val,
+					"high": val,
+					"type": "point"
+				}
+			)
 
 	specs = sorted(specs, key = lambda x: (x["low"], x["high"]))
 
 	for i in range(1, len(specs)):
-		if specs[i]["low"] <= specs[i - 1]["high"]:
+		prev = specs[i - 1]
+		curr = specs[i]
+
+		if curr["low"] <= prev["high"]:
 			raise ValueError(
 				"fixpoints must be mutually exclusive. Exact fixpoints and range endpoints are inclusive, so overlapping or duplicate fixpoints are not allowed."
 			)
@@ -135,39 +155,42 @@ def _normalize_fixpoint_specs(fixpoints):
 	return specs
 
 
-def _fixed_bin_mask(x, spec):
+def _make_fixed_bin_condition(ds, colname, spec):
 	if spec["type"] == "range":
-		return (x >= spec["low"]) & (x <= spec["high"])
+		return (
+			(ds[colname] >= float(spec["low"])) &
+			(ds[colname] <= float(spec["high"]))
+		)
 
-	return x == spec["low"]
+	return ds[colname] == float(spec["low"])
 
 
-def _fixed_bin_label(spec):
+def _make_fixed_bin_label(spec):
 	if spec["type"] == "range":
 		return f"{_fmt_bin_num(spec['low'])} <= x <= {_fmt_bin_num(spec['high'])}"
 
 	return f"x = {_fmt_bin_num(spec['low'])}"
 
 
-def _open_interval_mask(x, lower = None, upper = None):
-	mask = pd.Series(True, index = x.index)
+def _make_open_interval_condition(ds, colname, lower = None, upper = None):
+	cond = pd.Series(True, index = ds.index)
 
 	if lower is not None:
-		mask = mask & (x > lower)
+		cond = cond & (ds[colname] > float(lower))
 
 	if upper is not None:
-		mask = mask & (x < upper)
+		cond = cond & (ds[colname] < float(upper))
 
-	return mask
+	return cond
 
 
-def _interval_summary(x, mask):
-	vals = x[mask]
+def _collect_interval_summary(ds, cond):
+	vals = ds.loc[cond, "_xform_old_feature"]
 
 	return {
-		"n": int(vals.count()),
-		"min_val": vals.min() if vals.count() > 0 else None,
-		"max_val": vals.max() if vals.count() > 0 else None
+		"n": int(cond.sum()),
+		"min_val": vals.min() if vals.notna().any() else None,
+		"max_val": vals.max() if vals.notna().any() else None
 	}
 
 
@@ -185,11 +208,12 @@ def _allocate_tail_bins(tail_segments, budget):
 
 	for seg in tail_segments:
 		raw = budget * seg["n"] / total_n
+		base = max(1, int(math.floor(raw)))
 
 		raw_allocations.append(
 			{
 				"name": seg["name"],
-				"base": max(1, int(math.floor(raw))),
+				"base": base,
 				"remainder": raw - math.floor(raw)
 			}
 		)
@@ -215,13 +239,20 @@ def _allocate_tail_bins(tail_segments, budget):
 	return {x["name"]: x["base"] for x in raw_allocations}
 
 
-def _tail_bin_specs(x, lower, upper, observed_min, observed_max, n_bins):
+def _make_tail_bin_specs(ds, colname, lower, upper, observed_min, observed_max, n_bins):
 	if observed_min is None or observed_max is None:
 		return []
 
 	n_bins = int(max(n_bins, 1))
 
 	if n_bins == 1 or float(observed_min) == float(observed_max):
+		cond = _make_open_interval_condition(
+			ds = ds,
+			colname = colname,
+			lower = lower,
+			upper = upper
+		)
+
 		if lower is None and upper is not None:
 			label = f"x < {_fmt_bin_num(upper)}"
 		elif lower is not None and upper is None:
@@ -231,7 +262,7 @@ def _tail_bin_specs(x, lower, upper, observed_min, observed_max, n_bins):
 		else:
 			label = f"x = {_fmt_bin_num(observed_min)}"
 
-		return [{"mask": _open_interval_mask(x, lower, upper), "label": label}]
+		return [{"cond": cond, "label": label}]
 
 	bin_specs = []
 
@@ -240,7 +271,7 @@ def _tail_bin_specs(x, lower, upper, observed_min, observed_max, n_bins):
 		end = float(upper)
 
 		if end <= start:
-			return _tail_bin_specs(x, lower, upper, observed_min, observed_max, 1)
+			return _make_tail_bin_specs(ds, colname, lower, upper, observed_min, observed_max, 1)
 
 		bounds = np.linspace(start, end, n_bins + 1)
 
@@ -248,42 +279,49 @@ def _tail_bin_specs(x, lower, upper, observed_min, observed_max, n_bins):
 			lo = float(bounds[i])
 			hi = float(bounds[i + 1])
 
-			bin_specs.append(
-				{
-					"mask": (x >= lo) & (x < hi),
-					"label": f"{_fmt_bin_num(lo)} <= x < {_fmt_bin_num(hi)}"
-				}
+			cond = (
+				(ds[colname] >= lo) &
+				(ds[colname] < hi)
 			)
+
+			label = f"{_fmt_bin_num(lo)} <= x < {_fmt_bin_num(hi)}"
+
+			bin_specs.append({"cond": cond, "label": label})
 
 	elif lower is not None and upper is None:
 		start = float(lower)
 		end = float(observed_max)
 
 		if end <= start:
-			return _tail_bin_specs(x, lower, upper, observed_min, observed_max, 1)
+			return _make_tail_bin_specs(ds, colname, lower, upper, observed_min, observed_max, 1)
 
 		bounds = np.linspace(start, end, n_bins + 1)
 
 		for i in range(n_bins):
 			lo = float(bounds[i])
 			hi = float(bounds[i + 1])
-			first = i == 0
-			last = i == n_bins - 1
 
-			lower_mask = (x > lo) if first else (x >= lo)
-			upper_mask = (x <= hi) if last else (x < hi)
-			lower_symbol = "<" if first else "<="
-			upper_symbol = "<=" if last else "<"
+			lower_cond = ds[colname] > lo if i == 0 else ds[colname] >= lo
+			upper_cond = ds[colname] <= hi if i == n_bins - 1 else ds[colname] < hi
 
-			bin_specs.append(
-				{
-					"mask": lower_mask & upper_mask,
-					"label": f"{_fmt_bin_num(lo)} {lower_symbol} x {upper_symbol} {_fmt_bin_num(hi)}"
-				}
-			)
+			cond = lower_cond & upper_cond
+
+			if i == 0:
+				lower_symbol = "<"
+			else:
+				lower_symbol = "<="
+
+			if i == n_bins - 1:
+				upper_symbol = "<="
+			else:
+				upper_symbol = "<"
+
+			label = f"{_fmt_bin_num(lo)} {lower_symbol} x {upper_symbol} {_fmt_bin_num(hi)}"
+
+			bin_specs.append({"cond": cond, "label": label})
 
 	else:
-		return _tail_bin_specs(x, lower, upper, observed_min, observed_max, 1)
+		return _make_tail_bin_specs(ds, colname, lower, upper, observed_min, observed_max, 1)
 
 	return bin_specs
 
@@ -295,67 +333,73 @@ def _apply_minmax(ds, feature, minmax):
 	if len(minmax) != 2:
 		raise ValueError("minmax must be None or a 2-element list: [floor, cap].")
 
-	ds = ds.copy()
-	ds[feature] = ds[feature].clip(lower = float(minmax[0]), upper = float(minmax[1]))
-	return ds
+	floor_val = float(minmax[0])
+	cap_val = float(minmax[1])
 
-
-def _add_missing_bin(order, label, x):
-	"""Rows whose feature is missing go to a last 'Missing' bin."""
-	missing = x.isna()
-
-	if missing.any():
-		order = order.where(~missing, order.max() + 1 if order.notna().any() else 1)
-		label = label.where(~missing, MISSING_LABEL)
-
-	return order, label
+	return ds.assign(**{feature: ds[feature].clip(lower = floor_val, upper = cap_val)})
 
 
 def _build_numeric_bins(ds, feature, fixpoints, unique_values):
-	"""Return the feature as float plus a bin order and bin label for each row."""
 	fixpoint_specs = _normalize_fixpoint_specs(fixpoints)
-	num_bins = _num_bins(unique_values)
-	x = ds[feature].astype(float)
 
-	order = pd.Series(np.nan, index = ds.index)
-	label = pd.Series(None, index = ds.index, dtype = object)
+	if unique_values > 15:
+		num_bins = int(math.ceil(15 + math.log2(unique_values - 15) / 2))
+	else:
+		num_bins = unique_values
+
+	temp = ds.assign(_xform_old_feature = ds[feature].astype(float))
+	has_value = temp["_xform_old_feature"].notna()
 
 	if len(fixpoint_specs) == 0:
-		min_val = x.min()
-		max_val = x.max()
+		min_val = temp["_xform_old_feature"].min()
+		max_val = temp["_xform_old_feature"].max()
 
-		if pd.isna(min_val) or min_val == max_val:
-			order[x.notna()] = 1
-			label[x.notna()] = x[x.notna()].map(lambda v: f"x = {_fmt_bin_num(round(v, 4))}")
+		if pd.isna(min_val) or pd.isna(max_val) or min_val == max_val:
+			bin_order_expr = pd.Series(1.0, index = temp.index).where(has_value)
+			bin_label_expr = ("x = " + temp["_xform_old_feature"].round(4).astype(str)).where(has_value)
 
-		else:
-			bin_width = (float(max_val) - float(min_val)) / num_bins
-			idx = (np.floor((x - min_val) / bin_width) + 1).clip(1, num_bins)
-			lower = min_val + (idx - 1) * bin_width
-			upper = min_val + idx * bin_width
-
-			order = idx
-			label = pd.Series(
-				[
-					None if pd.isna(i) else f"{_fmt_bin_num(round(lo, 4))} - {_fmt_bin_num(round(hi, 4))}"
-					for i, lo, hi in zip(idx, lower, upper)
-				],
-				index = ds.index,
-				dtype = object
+			return temp.assign(
+				_xform_bin_order = bin_order_expr,
+				_xform_bin_label = bin_label_expr
 			)
 
-		order, label = _add_missing_bin(order, label, x)
-		return x, order, label
+		bin_width = (float(max_val) - float(min_val)) / num_bins
+
+		raw_idx = np.floor((temp["_xform_old_feature"] - float(min_val)) / float(bin_width)) + 1
+		interval_idx = raw_idx.clip(lower = 1, upper = num_bins)
+		lower_expr = float(min_val) + (interval_idx - 1) * float(bin_width)
+		upper_expr = float(min_val) + interval_idx * float(bin_width)
+
+		interval_label = (
+			lower_expr.round(4).astype(str) +
+			" - " +
+			upper_expr.round(4).astype(str)
+		).where(has_value)
+
+		return temp.assign(
+			_xform_bin_order = interval_idx,
+			_xform_bin_label = interval_label
+		)
 
 	segments = []
 	first_spec = fixpoint_specs[0]
 	last_spec = fixpoint_specs[-1]
 
-	before = _interval_summary(x, x < first_spec["low"])
+	before_cond = temp["_xform_old_feature"] < float(first_spec["low"])
+	before_summary = _collect_interval_summary(temp, before_cond)
 
-	if before["n"] > 0:
+	if before_summary["n"] > 0:
 		segments.append(
-			{"name": "before_first_fixpoint", "kind": "tail", "lower": None, "upper": first_spec["low"], **before}
+			{
+				"name": "before_first_fixpoint",
+				"kind": "tail",
+				"position": "before",
+				"lower": None,
+				"upper": first_spec["low"],
+				"n": before_summary["n"],
+				"min_val": before_summary["min_val"],
+				"max_val": before_summary["max_val"]
+			}
 		)
 
 	for i in range(len(fixpoint_specs) - 1):
@@ -363,102 +407,307 @@ def _build_numeric_bins(ds, feature, fixpoints, unique_values):
 		next_spec = fixpoint_specs[i + 1]
 
 		if prev_spec["high"] < next_spec["low"]:
-			gap = _interval_summary(x, (x > prev_spec["high"]) & (x < next_spec["low"]))
+			gap_cond = (
+				(temp["_xform_old_feature"] > float(prev_spec["high"])) &
+				(temp["_xform_old_feature"] < float(next_spec["low"]))
+			)
 
-			if gap["n"] > 0:
+			gap_summary = _collect_interval_summary(temp, gap_cond)
+
+			if gap_summary["n"] > 0:
 				segments.append(
-					{"name": f"gap_after_{i}", "kind": "gap", "lower": prev_spec["high"], "upper": next_spec["low"], **gap}
+					{
+						"name": f"gap_after_{i}",
+						"kind": "gap",
+						"position": i,
+						"lower": prev_spec["high"],
+						"upper": next_spec["low"],
+						"n": gap_summary["n"],
+						"min_val": gap_summary["min_val"],
+						"max_val": gap_summary["max_val"]
+					}
 				)
 
-	after = _interval_summary(x, x > last_spec["high"])
+	after_cond = temp["_xform_old_feature"] > float(last_spec["high"])
+	after_summary = _collect_interval_summary(temp, after_cond)
 
-	if after["n"] > 0:
+	if after_summary["n"] > 0:
 		segments.append(
-			{"name": "after_last_fixpoint", "kind": "tail", "lower": last_spec["high"], "upper": None, **after}
+			{
+				"name": "after_last_fixpoint",
+				"kind": "tail",
+				"position": "after",
+				"lower": last_spec["high"],
+				"upper": None,
+				"n": after_summary["n"],
+				"min_val": after_summary["min_val"],
+				"max_val": after_summary["max_val"]
+			}
 		)
 
-	gap_segments = [s for s in segments if s["kind"] == "gap"]
-	tail_segments = [s for s in segments if s["kind"] == "tail"]
+	gap_segments = [x for x in segments if x["kind"] == "gap"]
+	tail_segments = [x for x in segments if x["kind"] == "tail"]
 
 	interval_budget = int(max(num_bins - len(fixpoint_specs), 1))
 	tail_budget = int(max(interval_budget - len(gap_segments), 0))
 	tail_allocations = _allocate_tail_bins(tail_segments, tail_budget)
 
-	def tail_specs(seg):
-		return _tail_bin_specs(
-			x, seg["lower"], seg["upper"], seg["min_val"], seg["max_val"], tail_allocations[seg["name"]]
-		)
-
 	bin_specs = []
-	before_segment = next((s for s in segments if s["name"] == "before_first_fixpoint"), None)
+
+	before_segment = next((x for x in segments if x["name"] == "before_first_fixpoint"), None)
 
 	if before_segment is not None:
-		bin_specs = bin_specs + tail_specs(before_segment)
+		bin_specs = bin_specs + _make_tail_bin_specs(
+			ds = temp,
+			colname = "_xform_old_feature",
+			lower = before_segment["lower"],
+			upper = before_segment["upper"],
+			observed_min = before_segment["min_val"],
+			observed_max = before_segment["max_val"],
+			n_bins = tail_allocations[before_segment["name"]]
+		)
 
 	for i, spec in enumerate(fixpoint_specs):
-		bin_specs.append({"mask": _fixed_bin_mask(x, spec), "label": _fixed_bin_label(spec)})
+		bin_specs.append(
+			{
+				"cond": _make_fixed_bin_condition(temp, "_xform_old_feature", spec),
+				"label": _make_fixed_bin_label(spec)
+			}
+		)
 
-		gap_segment = next((s for s in segments if s["name"] == f"gap_after_{i}"), None)
+		gap_segment = next((x for x in segments if x["name"] == f"gap_after_{i}"), None)
 
 		if gap_segment is not None:
 			bin_specs.append(
 				{
-					"mask": _open_interval_mask(x, gap_segment["lower"], gap_segment["upper"]),
+					"cond": _make_open_interval_condition(
+						ds = temp,
+						colname = "_xform_old_feature",
+						lower = gap_segment["lower"],
+						upper = gap_segment["upper"]
+					),
 					"label": f"{_fmt_bin_num(gap_segment['lower'])} < x < {_fmt_bin_num(gap_segment['upper'])}"
 				}
 			)
 
-	after_segment = next((s for s in segments if s["name"] == "after_last_fixpoint"), None)
+	after_segment = next((x for x in segments if x["name"] == "after_last_fixpoint"), None)
 
 	if after_segment is not None:
-		bin_specs = bin_specs + tail_specs(after_segment)
+		bin_specs = bin_specs + _make_tail_bin_specs(
+			ds = temp,
+			colname = "_xform_old_feature",
+			lower = after_segment["lower"],
+			upper = after_segment["upper"],
+			observed_min = after_segment["min_val"],
+			observed_max = after_segment["max_val"],
+			n_bins = tail_allocations[after_segment["name"]]
+		)
 
-	# first matching bin wins, as in a chain of F.when(...)
+	# first matching spec wins, as in Spark's F.when(...).when(...) chain
+	bin_order_expr = pd.Series(np.nan, index = temp.index)
+	bin_label_expr = pd.Series(None, index = temp.index, dtype = object)
+
 	for i, spec in enumerate(bin_specs):
-		hit = spec["mask"] & order.isna()
-		order[hit] = i + 1
-		label[hit] = spec["label"]
+		hit = spec["cond"] & bin_order_expr.isna()
+		bin_order_expr[hit] = i + 1
+		bin_label_expr[hit] = spec["label"]
 
-	order, label = _add_missing_bin(order, label, x)
-	return x, order, label
-
-
-def _build_categorical_bins(ds, feature, num_bins):
-	"""
-	Keep the num_bins most common values with more than 1% of rows; the rest are 'All others'.
-
-	Bins run in the column's category order if it is a pandas Categorical,
-	otherwise from most to least common.
-	"""
-	x = ds[feature]
-	share = x.value_counts(normalize = True, dropna = True)
-	kept = share[share > 0.01].index[:num_bins].tolist()
-
-	if isinstance(x.dtype, pd.CategoricalDtype):
-		kept = [c for c in x.cat.categories if c in kept]
-
-	rank = {v: i + 1 for i, v in enumerate(kept)}
-
-	order = x.map(rank)
-	label = x.astype(object).where(order.notna(), OTHERS_LABEL).astype(str)
-	order = order.astype(float).fillna(len(kept) + 1)
-
-	return x, order, label
+	return temp.assign(
+		_xform_bin_order = bin_order_expr,
+		_xform_bin_label = bin_label_expr
+	)
 
 
-def _bin_feature(work, feature, fixpoints):
-	unique_values = work[feature].nunique(dropna = True)
-	is_numeric = pd.api.types.is_numeric_dtype(work[feature]) and not pd.api.types.is_bool_dtype(work[feature])
+def _build_categorical_bins(ds, feature, total_rows, num_bins):
+	agg_segment = (
+		ds
+		.groupby(feature, observed = True, sort = False)
+		.size()
+		.rename("volume")
+		.to_frame()
+	)
 
-	if is_numeric:
-		x, order, label = _build_numeric_bins(work, feature, fixpoints, unique_values)
+	agg_segment["percent"] = agg_segment["volume"] / total_rows
+	agg_segment = agg_segment.sort_values("percent", ascending = False, kind = "stable")
+
+	segment_list = agg_segment[agg_segment["percent"] > 0.01].index[:num_bins].tolist()
+
+	# a pandas Categorical keeps its own category order; otherwise most to least common
+	if isinstance(ds[feature].dtype, pd.CategoricalDtype):
+		segment_list = [x for x in ds[feature].cat.categories if x in segment_list]
+
+	segment_rank = {x: i + 1 for i, x in enumerate(segment_list)}
+	in_segment = ds[feature].isin(segment_list)
+
+	temp = ds.assign(
+		_xform_old_feature = ds[feature],
+		_xform_bin_label = ds[feature].astype(object).astype(str).where(in_segment, "All others"),
+		_xform_bin_order = ds[feature].astype(object).map(segment_rank).where(in_segment, len(segment_list) + 1).astype(float)
+	)
+
+	return temp
+
+
+def _build_preagg_bins(ds, feature, is_numeric):
+	"""Each distinct value of an already aggregated feature is its own bin."""
+	values = ds[feature]
+
+	if isinstance(values.dtype, pd.CategoricalDtype):
+		segment_list = [x for x in values.cat.categories if (values == x).any()]
+	elif is_numeric:
+		segment_list = sorted(values.dropna().unique().tolist())
 	else:
-		x, order, label = _build_categorical_bins(work, feature, _num_bins(unique_values))
+		segment_list = pd.unique(values.dropna()).tolist()
 
-	return work.assign(_xform_old_feature = x, _xform_bin_order = order, _xform_bin_label = label), is_numeric
+	segment_rank = {x: i + 1 for i, x in enumerate(segment_list)}
+	segment_label = {x: _fmt_bin_num(x) if is_numeric else str(x) for x in segment_list}
+
+	temp = ds.assign(
+		_xform_old_feature = values,
+		_xform_bin_order = values.astype(object).map(segment_rank).astype(float),
+		_xform_bin_label = values.astype(object).map(segment_label)
+	)
+
+	return temp
 
 
-def _style_axes(ax1, ax2):
+def _weighted_mean(ds, keys, cols):
+	"""Mean of each col by group, weighted by _xform_weight and skipping missing values."""
+	work = ds[keys].copy() if len(keys) > 0 else pd.DataFrame(index = ds.index)
+
+	for c in cols:
+		val = ds[c].astype(float)
+		has_val = val.notna()
+		work[f"_num_{c}"] = (ds["_xform_weight"] * val).where(has_val, 0)
+		work[f"_den_{c}"] = ds["_xform_weight"].where(has_val, 0)
+
+	if len(keys) > 0:
+		sums = work.groupby(keys, dropna = False, observed = True, sort = False).sum()
+	else:
+		sums = work.sum().to_frame().T
+
+	return pd.DataFrame(
+		{c: sums[f"_num_{c}"] / sums[f"_den_{c}"].replace(0, np.nan) for c in cols},
+		index = sums.index
+	)
+
+
+def _summarize_bins(temp, keys, line_cols, is_numeric, total_volume):
+	"""One row per bin: feature range, volume, volume share and the (weighted) mean of each line."""
+	summary = (
+		temp
+		.groupby(keys, dropna = False, observed = True, sort = False)
+		.agg(
+			min_val = ("_xform_old_feature", "min" if is_numeric else "first"),
+			max_val = ("_xform_old_feature", "max" if is_numeric else "first"),
+			volume = ("_xform_weight", "sum")
+		)
+	)
+
+	summary["vol_share"] = summary["volume"] / total_volume * 100
+	summary = summary.join(_weighted_mean(temp, keys, line_cols))
+
+	return (
+		summary
+		.reset_index()
+		.sort_values("_xform_bin_order", na_position = "last", kind = "stable")
+		.reset_index(drop = True)
+	)
+
+
+def _cmyk_to_rgb(cmyk):
+	c, m, y, k = [float(v) for v in cmyk]
+
+	if max(c, m, y, k) > 1:
+		c, m, y, k = c / 100, m / 100, y / 100, k / 100
+
+	return ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+
+
+def _is_cmyk(x):
+	return (
+		isinstance(x, (list, tuple)) and
+		len(x) == 4 and
+		all([isinstance(v, (int, float)) and not isinstance(v, bool) for v in x])
+	)
+
+
+def _to_color(x):
+	if _is_cmyk(x):
+		return _cmyk_to_rgb(x)
+
+	return mcolors.to_rgba(x)
+
+
+def _parse_linecolors(linecolors):
+	"""linecolors may be a color, a list of colors, a {column: {value: color}} dict, or that dict as JSON text or a .json file."""
+	if isinstance(linecolors, str):
+		text = linecolors.strip()
+
+		if text.startswith("{") or text.startswith("["):
+			return json.loads(text)
+
+		if text.lower().endswith(".json") and os.path.exists(text):
+			with open(text) as f:
+				return json.load(f)
+
+	return linecolors
+
+
+def _pick_line_colors(linecolors, lookup_col, line_names, palette):
+	"""
+	Colors for the secondary lines, in line_names order.
+
+	A list is recycled when shorter than line_names; a dict is read as
+	linecolors[lookup_col][name] (group lines) or linecolors[name] (column lines).
+	Anything not covered falls back to the default palette.
+	"""
+	n = len(line_names)
+	default_colors = _pick_colors(palette, n + 1)[1:] or palette[1:]
+	colors = [default_colors[i % len(default_colors)] for i in range(n)]
+
+	linecolors = _parse_linecolors(linecolors)
+
+	if linecolors is None or n == 0:
+		return colors
+
+	if isinstance(linecolors, dict):
+		lookup = linecolors.get(lookup_col, {}) if lookup_col is not None else linecolors
+
+		if not isinstance(lookup, dict):
+			lookup = {}
+
+		lookup = {str(k): v for k, v in lookup.items()}
+
+		for i, name in enumerate(line_names):
+			val = lookup.get(str(name))
+
+			if val is not None and not isinstance(val, dict):
+				colors[i] = _to_color(val)
+
+		return colors
+
+	if isinstance(linecolors, (list, tuple)) and not _is_cmyk(linecolors):
+		color_list = [_to_color(x) for x in linecolors]
+	else:
+		color_list = [_to_color(linecolors)]
+
+	if len(color_list) == 0:
+		return colors
+
+	return [color_list[i % len(color_list)] for i in range(n)]
+
+
+def _make_title(feature, target, morelines):
+	title = f"{feature} vs {target}"
+
+	if len(morelines) > 0:
+		title = title + ", by " + ", ".join([str(x) for x in morelines])
+
+	return title
+
+
+def _style_axes(ax1, ax2, show_volume):
 	"""Golden-ratio plot area, no top border, gray volume axis."""
 	for ax in [ax1, ax2]:
 		ax.set_box_aspect(1 / GOLDEN_RATIO)
@@ -467,6 +716,10 @@ def _style_axes(ax1, ax2):
 	# ax1 sits on top of ax2, so its own right spine would cover the gray one
 	ax1.spines["right"].set_visible(False)
 	ax2.spines["left"].set_visible(False)
+
+	if not show_volume:
+		ax2.axis("off")
+		return
 
 	ax2.spines["right"].set_color(VOLUME_COLOR)
 	ax2.tick_params(axis = "y", colors = VOLUME_COLOR)
@@ -482,7 +735,7 @@ def _draw_volume(ax2, xpos, volume):
 
 
 def _draw_average(ax1, avg_target_rate):
-	"""Faint dotted average line under the data lines, labelled in the middle on a white patch."""
+	"""Faint dotted average line under the data lines, labelled at the right axis on a white patch."""
 	if avg_target_rate is None or pd.isna(avg_target_rate):
 		return
 
@@ -496,11 +749,11 @@ def _draw_average(ax1, avg_target_rate):
 	)
 
 	ax1.text(
-		0.5,
+		0.99,
 		avg_target_rate,
 		f"Average = {avg_target_rate:,.2f}",
 		transform = ax1.get_yaxis_transform(),      # x in axes fraction, y in data units
-		ha = "center",
+		ha = "right",
 		va = "center",
 		fontsize = 8,
 		fontstyle = "italic",
@@ -512,23 +765,14 @@ def _draw_average(ax1, avg_target_rate):
 
 def _set_rate_limits(ax1, target_values, plotted_values):
 	"""Fix the rate axis to [0, 1] when the target and every plotted line lie in [0, 1]."""
-	t = pd.Series(target_values).dropna()
+	t = pd.Series(target_values, dtype = float).dropna()
 	p = pd.Series(np.asarray(plotted_values, dtype = float).ravel()).dropna()
 
 	if len(t) > 0 and t.between(0, 1).all() and p.between(0, 1).all():
 		ax1.set_ylim(0, 1)
 
 
-def _make_title(feature, target, morelines):
-	title = f"{feature} vs {target}"
-
-	if len(morelines) > 0:
-		title = title + ", by " + ", ".join([str(m) for m in morelines])
-
-	return title
-
-
-def MakePandasXformGraph(
+def MakeXformGraph(
 	ds,
 	feature,
 	target,
@@ -542,7 +786,10 @@ def MakePandasXformGraph(
 	show = True,
 	save = True,
 	figsize = (12, 7.5),
-	dpi = 150
+	dpi = 150,
+	linecolors = None,
+	preagg = False,
+	volume = None
 ):
 	os.makedirs(path, exist_ok = True)
 
@@ -563,54 +810,109 @@ def MakePandasXformGraph(
 	if linetypes not in ["column", "group"]:
 		raise ValueError("linetypes must be 'column' or 'group'.")
 
-	required_cols = list(dict.fromkeys([c for c in [feature, target] + morelines if c not in [None, ""]]))
+	if preagg and volume is not None and volume in [feature, target] + morelines:
+		raise ValueError("volume must be its own column, not the feature, target or a moreline.")
+
+	required_cols = [feature, target] + morelines
+
+	if preagg and volume is not None:
+		required_cols = required_cols + [volume]
+
+	required_cols = list(dict.fromkeys([x for x in required_cols if x not in [None, ""]]))
 
 	work = ds[required_cols]
-	work = _apply_minmax(work, feature, minmax)
+
+	if not preagg:
+		work = _apply_minmax(work, feature, minmax)
+
+	# granular rows weigh 1 each; preaggregated rows weigh their volume (or 1 if none is given)
+	if preagg and volume is not None:
+		work = work.assign(_xform_weight = work[volume].astype(float).fillna(0))
+	else:
+		work = work.assign(_xform_weight = 1.0)
 
 	total_rows = len(work)
-	avg_target_rate = work[target].mean()
+	total_volume = work["_xform_weight"].sum()
+	avg_target_rate = _weighted_mean(work, [], [target])[target].iloc[0]
 
-	temp, is_numeric = _bin_feature(work, feature, fixpoints)
+	unique_values = work[feature].nunique(dropna = True)
+	is_numeric = _is_numeric_col(work, feature)
+
+	if unique_values > 15:
+		num_bins = int(math.ceil(15 + math.log2(unique_values - 15) / 2))
+	else:
+		num_bins = unique_values
+
+	if preagg:
+		temp = _build_preagg_bins(
+			ds = work,
+			feature = feature,
+			is_numeric = is_numeric
+		)
+	elif is_numeric:
+		temp = _build_numeric_bins(
+			ds = work,
+			feature = feature,
+			fixpoints = fixpoints,
+			unique_values = unique_values
+		)
+	else:
+		temp = _build_categorical_bins(
+			ds = work,
+			feature = feature,
+			total_rows = total_rows,
+			num_bins = num_bins
+		)
+
+	# rows with a missing feature form a last bin, as Spark's null group does
+	temp = temp.assign(_xform_bin_label = temp["_xform_bin_label"].fillna("Missing"))
+
 	keys = ["_xform_bin_order", "_xform_bin_label"]
-
-	base_aggs = {
-		"min_val": ("_xform_old_feature", "min" if is_numeric else "first"),
-		"max_val": ("_xform_old_feature", "max" if is_numeric else "first"),
-		"volume": ("_xform_old_feature", "size")
-	}
+	show_volume = not (preagg and volume is None)
 
 	fig, ax1 = plt.subplots(figsize = figsize)
 	plt.grid(False)
+
 	ax2 = ax1.twinx()
 
 	ax1.set_zorder(ax2.get_zorder() + 1)
 	ax1.patch.set_visible(False)
 
 	if linetypes == "column":
-		line_cols = [target] + morelines
+		line_cols = list(dict.fromkeys([target] + morelines))
 
-		grouped_df = (
-			temp
-			.groupby(keys, dropna = False)
-			.agg(**base_aggs, **{c: (c, "mean") for c in line_cols})
-			.reset_index()
-			.sort_values("_xform_bin_order")
-			.reset_index(drop = True)
+		grouped_df = _summarize_bins(temp, keys, line_cols, is_numeric, total_volume)
+		pdf = grouped_df
+		xvals = pdf["_xform_bin_label"].astype(str).tolist()
+		xpos = np.arange(len(pdf))
+
+		if show_volume:
+			_draw_volume(ax2, xpos, pdf["volume"])
+
+		more_cols = line_cols[1:]
+		colors = _pick_line_colors(linecolors, None, more_cols, COLUMN_COLORS)
+
+		for i, c in enumerate(more_cols):
+			ax1.plot(
+				xpos,
+				pdf[c],
+				color = colors[i],
+				linewidth = MORELINE_LINEWIDTH,
+				linestyle = "-",
+				zorder = 3
+			)
+
+		ax1.plot(
+			xpos,
+			pdf[target],
+			color = OVERALL_COLOR,
+			linewidth = OVERALL_LINEWIDTH,
+			linestyle = "-",
+			zorder = 4
 		)
-		grouped_df["vol_share"] = grouped_df["volume"] / total_rows * 100
-
-		xpos = np.arange(len(grouped_df))
-		_draw_volume(ax2, xpos, grouped_df["volume"])
-
-		colors = _pick_colors(COLUMN_COLORS, len(line_cols))
-		linewidth = 2.75 if len(line_cols) == 1 else 1.75
-
-		for i, c in enumerate(line_cols):
-			ax1.plot(xpos, grouped_df[c], color = colors[i], linewidth = linewidth, linestyle = "-", zorder = 3)
 
 		ax1.set_ylabel("Rate / Average Value")
-		plotted_values = grouped_df[line_cols].to_numpy()
+		plotted_values = pdf[line_cols].to_numpy()
 
 	else:
 		if len(morelines) != 1:
@@ -618,57 +920,58 @@ def MakePandasXformGraph(
 
 		group_col = morelines[0]
 
-		grouped_df = (
-			temp
-			.groupby(keys, dropna = False)
-			.agg(**base_aggs, **{target: (target, "mean")})
-			.reset_index()
-			.sort_values("_xform_bin_order")
-			.reset_index(drop = True)
-		)
-		grouped_df["vol_share"] = grouped_df["volume"] / total_rows * 100
+		base_df = _summarize_bins(temp, keys, [target], is_numeric, total_volume)
 
-		group_pdf = (
-			temp
-			.groupby(keys + [group_col], observed = True)[target]
-			.mean()
-			.rename("group_target_rate")
+		group_df = (
+			_weighted_mean(temp, keys + [group_col], [target])
+			.rename(columns = {target: "group_target_rate"})
 			.reset_index()
 		)
 
-		xpos = np.arange(len(grouped_df))
-		order_to_xpos = dict(zip(grouped_df["_xform_bin_order"].tolist(), xpos))
-		_draw_volume(ax2, xpos, grouped_df["volume"])
+		pdf = base_df
+		group_pdf = group_df.dropna(subset = ["group_target_rate"])
+		xvals = pdf["_xform_bin_label"].astype(str).tolist()
+		xpos = np.arange(len(pdf))
+		label_to_xpos = dict(zip(xvals, xpos))
+
+		if show_volume:
+			_draw_volume(ax2, xpos, pdf["volume"])
 
 		group_values = sorted(group_pdf[group_col].dropna().astype(str).unique().tolist())
-		colors = _pick_colors(GROUP_COLORS, len(group_values) + 1)
-		linewidth = 2.75 if len(group_values) == 0 else 1.75
-
-		ax1.plot(xpos, grouped_df[target], color = colors[0], linewidth = linewidth, linestyle = "-", zorder = 3)
+		colors = _pick_line_colors(linecolors, group_col, group_values, GROUP_COLORS)
 
 		for i, gv in enumerate(group_values):
 			tmp = group_pdf[group_pdf[group_col].astype(str) == gv].copy()
-			tmp["_xpos"] = tmp["_xform_bin_order"].map(order_to_xpos)
-			tmp = tmp.dropna(subset = ["_xpos"]).sort_values("_xform_bin_order")
+			tmp["_xpos"] = tmp["_xform_bin_label"].astype(str).map(label_to_xpos)
+			tmp = tmp.dropna(subset = ["_xpos"]).sort_values("_xpos")
 
 			ax1.plot(
 				tmp["_xpos"],
 				tmp["group_target_rate"],
-				color = colors[min(i + 1, len(colors) - 1)],
-				linewidth = linewidth,
+				color = colors[i],
+				linewidth = MORELINE_LINEWIDTH,
 				linestyle = "-",
 				zorder = 3
 			)
 
+		ax1.plot(
+			xpos,
+			pdf[target],
+			color = OVERALL_COLOR,
+			linewidth = OVERALL_LINEWIDTH,
+			linestyle = "-",
+			zorder = 4
+		)
+
 		ax1.set_ylabel(f"{target} Rate")
-		plotted_values = np.concatenate([grouped_df[target].to_numpy(), group_pdf["group_target_rate"].to_numpy()])
+		plotted_values = np.concatenate([pdf[target].to_numpy(), group_pdf["group_target_rate"].to_numpy()])
 
 	_set_rate_limits(ax1, work[target], plotted_values)
 	_draw_average(ax1, avg_target_rate)
-	_style_axes(ax1, ax2)
+	_style_axes(ax1, ax2, show_volume)
 
 	ax1.set_xticks(xpos)
-	ax1.set_xticklabels(grouped_df["_xform_bin_label"].astype(str).tolist(), rotation = 330)
+	ax1.set_xticklabels(xvals, rotation = 330)
 	ax1.set_xlabel(feature)
 
 	for ax in [ax1, ax2]:
@@ -680,7 +983,10 @@ def MakePandasXformGraph(
 	ax1.set_title(title)
 	plt.tight_layout()
 
-	filename = os.path.join(path, f"XForm_{_clean_name(feature)}_{_clean_name(target)}_{_clean_name(tag)}.png")
+	filename = os.path.join(
+		path,
+		f"XForm_{_clean_name(feature)}_{_clean_name(target)}_{_clean_name(tag)}.png"
+	)
 
 	if save:
 		plt.savefig(filename, bbox_inches = "tight", dpi = dpi)
@@ -692,12 +998,12 @@ def MakePandasXformGraph(
 
 	return {
 		"fig": fig,
-		"grouped_df": grouped_df,
+		"grouped_df": grouped_df if linetypes == "column" else base_df,
 		"filename": filename
 	}
 
 
-def pandas_xform(
+def xform(
 	ds,
 	feature,
 	target,
@@ -711,13 +1017,26 @@ def pandas_xform(
 	show = True,
 	save = True,
 	figsize = (12, 7.5),
-	dpi = 150
+	dpi = 150,
+	linecolors = None,
+	preagg = False,
+	volume = None
 ):
 	"""
-	Plot binned feature-vs-target graphs from a pandas DataFrame.
+	Plot binned feature-vs-target graphs from a pandas DataFrame; one graph per (feature, target) pair.
 
-	Same arguments as codelib.xform. One graph per (feature, target) pair;
-	per-plot arguments may be given as a list with one entry per graph.
+	Same arguments as codelib.spark_xform.xform, plus:
+
+	linecolors  Colors for the morelines lines (the overall line is always black):
+	            a color, a list of colors (hex strings or CMYK 4-tuples, recycled
+	            when short), or a {moreline column: {value: color}} dict, which may
+	            also be given as JSON text or a path to a .json file.
+	preagg      False (default): ds is granular, one row per observation, and is
+	            binned and aggregated. True: ds is already aggregated, one row per
+	            feature value (and moreline value); each feature value is a bin and
+	            the values are plotted as given. minmax and fixpoints are ignored.
+	volume      With preagg = True, the column holding each row's volume. It draws
+	            the bars and weights the overall line; without it there are no bars.
 	"""
 	feature_list = _as_list(feature)
 	target_list = _as_list(target)
@@ -729,6 +1048,7 @@ def pandas_xform(
 	morelines_list = _normalize_per_plot_arg(morelines, g)
 	linetypes_list = _normalize_per_plot_arg(linetypes, g)
 	prediction_list = _normalize_per_plot_arg(prediction, g)
+	linecolors_list = _normalize_per_plot_arg(linecolors, g)
 
 	results = []
 	i = 0
@@ -740,24 +1060,32 @@ def pandas_xform(
 			if this_linetype in [None, "", []]:
 				this_linetype = "column"
 
-			results.append(
-				MakePandasXformGraph(
-					ds = ds,
-					feature = feat,
-					target = targ,
-					path = path,
-					minmax = minmax_list[i],
-					fixpoints = fixpoints_list[i],
-					morelines = morelines_list[i],
-					linetypes = this_linetype,
-					prediction = prediction_list[i],
-					tag = tag,
-					show = show,
-					save = save,
-					figsize = figsize,
-					dpi = dpi
-				)
+			result = MakeXformGraph(
+				ds = ds,
+				feature = feat,
+				target = targ,
+				path = path,
+				minmax = minmax_list[i],
+				fixpoints = fixpoints_list[i],
+				morelines = morelines_list[i],
+				linetypes = this_linetype,
+				prediction = prediction_list[i],
+				tag = tag,
+				show = show,
+				save = save,
+				figsize = figsize,
+				dpi = dpi,
+				linecolors = linecolors_list[i],
+				preagg = preagg,
+				volume = volume
 			)
+
+			results.append(result)
 			i = i + 1
 
 	return results
+
+
+# package-level names, so they don't clash with codelib.xform (Spark)
+pandas_xform = xform
+MakePandasXformGraph = MakeXformGraph

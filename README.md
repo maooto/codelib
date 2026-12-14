@@ -43,6 +43,13 @@ from codelib import pandas_xform
 # otherwise most to least common.
 pandas_xform(matches, feature = "Stack", target = "Win", path = "plots",
              morelines = ["Map"], linetypes = "group")
+
+# Already aggregated data: one row per stack and map, with a volume column.
+# linecolors sets the morelines colors: a list (recycled), or a dict / JSON
+# keyed by moreline column, then value. The overall line is always black.
+pandas_xform(stack_by_map, feature = "Stack Size", target = "Win Rate", path = "plots",
+             morelines = "Map", linetypes = "group", preagg = True, volume = "Matches Played",
+             linecolors = {"Map": {"Nuke": "#5eed2f", "Inferno": [0, 60, 100, 0]}})
 ```
 
 ## Development
