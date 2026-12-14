@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codelib"
+version = "0.1.0"
+description = "Data-science helper functions: conditional median imputation and binned feature/target graphs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Matt Clark" }]
+requires-python = ">=3.9"
+dependencies = [
+    "numpy",
+    "pandas>=1.5",
+]
+
+[project.optional-dependencies]
+spark = ["pyspark>=3.3", "matplotlib"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[project.urls]
+Homepage = "https://github.com/maooto/codelib"
