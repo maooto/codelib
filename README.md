@@ -6,11 +6,15 @@ Data-science helper functions.
 |---|---|---|
 | `ConditionalImpute` | pandas | Impute specified values of dataset columns to the conditional median |
 | `xform` / `MakeXformGraph` | PySpark | Plot the partial dependency graph of a list of variables |
+| `pandas_xform` / `MakePandasXformGraph` | pandas | The same graph from a pandas DataFrame, no Spark needed |
 
 ## Install
 
 ```bash
 pip install "git+https://github.com/maooto/codelib.git"
+
+# with pandas_xform (adds matplotlib)
+pip install "codelib[plot] @ git+https://github.com/maooto/codelib.git"
 
 # with the PySpark functions
 pip install "codelib[spark] @ git+https://github.com/maooto/codelib.git"
@@ -29,6 +33,16 @@ imputed, summary, schema = ConditionalImpute(
 
 # Same bins and medians on new data, nothing recalculated
 imputed_new, summary_new, _ = ConditionalImpute(new_ds, schema = schema)
+```
+
+```python
+from codelib import pandas_xform
+
+# Win rate by stack size, one line per map. For a categorical feature the bins
+# follow the column's category order if it is a pandas Categorical,
+# otherwise most to least common.
+pandas_xform(matches, feature = "Stack", target = "Win", path = "plots",
+             morelines = ["Map"], linetypes = "group")
 ```
 
 ## Development
