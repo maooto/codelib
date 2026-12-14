@@ -4,8 +4,8 @@ Data-science helper functions.
 
 | Function | Works on | What it does |
 |---|---|---|
-| `ConditionalImpute` | pandas | Replaces missing (or other specified) values with the median of the observation's group, where groups are formed by binning covariate columns. Returns a reusable schema to apply the same imputation to new data. |
-| `xform` / `MakeXformGraph` | PySpark | Bins a feature and graphs volume against one or more targets. |
+| `ConditionalImpute` | pandas | Impute specified values of dataset columns to the conditional median |
+| `xform` / `MakeXformGraph` | PySpark | Plot the partial dependency graph of a list of variables |
 
 ## Install
 
