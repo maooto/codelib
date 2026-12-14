@@ -2,7 +2,7 @@
 xform / MakeXformGraph: binned feature-vs-target graphs for pandas DataFrames.
 
 The pandas twin of codelib.spark_xform: same arguments, binning and plot, no PySpark.
-The package exports them as pandas_xform / MakePandasXformGraph.
+codelib.xform calls this module for pandas DataFrames.
 
 Requires matplotlib:  pip install "codelib[plot]"
 """
@@ -18,7 +18,7 @@ import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
 
-__all__ = ["xform", "MakeXformGraph", "pandas_xform", "MakePandasXformGraph"]
+__all__ = ["xform", "MakeXformGraph"]
 
 
 COLUMN_COLORS = [
@@ -1085,7 +1085,3 @@ def xform(
 
 	return results
 
-
-# package-level names, so they don't clash with codelib.xform (Spark)
-pandas_xform = xform
-MakePandasXformGraph = MakeXformGraph

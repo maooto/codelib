@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from codelib import pandas_xform
+from codelib import xform
 
 BLACK = mcolors.to_rgba("black")
 
@@ -35,7 +35,7 @@ def _preagg():
 
 
 def _run(ds, tmp_path, **kw):
-	return pandas_xform(ds, path = str(tmp_path), show = False, **kw)[0]
+	return xform(ds, path = str(tmp_path), show = False, **kw)[0]
 
 
 def _lines(ax):
