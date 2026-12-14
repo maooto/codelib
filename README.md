@@ -11,6 +11,8 @@ Data-science helper functions.
 Spark (`codelib.spark_xform`), a pandas DataFrame on pandas (`codelib.pandas_xform`).
 `linecolors`, `preagg` and `volume` are pandas-only for now.
 
+Full argument reference, examples and interaction effects: [docs/functions.md](docs/functions.md).
+
 ## Install
 
 ```bash
