@@ -17,8 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+plot = ["matplotlib>=3.3"]
 spark = ["pyspark>=3.3", "matplotlib"]
-dev = ["pytest"]
+dev = ["pytest", "matplotlib>=3.3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
